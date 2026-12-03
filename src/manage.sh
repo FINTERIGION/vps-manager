@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
 # vpsm - services, updates, kernel upgrades, BBR, uninstall and help
 
+xray_mem_limit() {
+    local mem target
+    mem=$(host_mem_mib)
+    target=$(( ((mem / 4 + 32) / 64) * 64 ))
+    ((target < 128)) && target=128
+    ((target > 1024)) && target=1024
+    printf '%sMiB\n' "$target"
+}
+
 install_units() {
     UNITS_CHANGED=""
     [[ -n ${VPSM_NO_SERVICE:-} ]] && return 0
     local unit_dir=${VPSM_SYSTEMD_DIR:-/etc/systemd/system}
     local units=(vpsm-xray.service vpsm-caddy.service vpsm-traffic.service vpsm-traffic.timer vpsm-firewall.service vpsm-futures-view.service vpsm-extra-sub.service vpsm-extra-sub.path)
-    local u dst tmp new f base domain port
+    local u dst tmp new f base domain port xray_mem
     mkdir -p "$unit_dir"
     domain=$(db_get '.settings.domain // ""' 2>/dev/null || echo "")
     port=$(fv_port 2>/dev/null || echo "8888")
+    xray_mem=$(xray_mem_limit)
+    if declare -F extra_sub_sync_marker >/dev/null; then
+        extra_sub_sync_marker
+    fi
     for u in "${units[@]}"; do
         dst=$unit_dir/$u
         [[ -f $SH_DIR/systemd/$u ]] || continue
@@ -20,11 +33,12 @@ install_units() {
             fi
             new=$(fv_render_unit) || err "Failed to render $u"
         else
-            new=$(sed -e "s#@ROOT@#$ROOT#g" -e "s#@DOMAIN@#$domain#g" -e "s#@PORT@#$port#g" "$SH_DIR/systemd/$u") ||
+            new=$(sed -e "s#@ROOT@#$ROOT#g" -e "s#@DOMAIN@#$domain#g" -e "s#@PORT@#$port#g" \
+                -e "s#@XRAY_MEM_LIMIT@#$xray_mem#g" "$SH_DIR/systemd/$u") ||
                 err "Failed to render $u"
         fi
         [[ -n $new ]] || err "Rendered unit $u is empty"
-        if [[ $new =~ @(ROOT|DOMAIN|PORT|FV_USER|FV_HOME|FV_ENV_FILE|FV_ALLOWED_HOSTS|FV_ALLOWED_ORIGINS|FV_CPU_OPTS|FV_ENV_OPTS)@ ]]; then
+        if [[ $new =~ @(ROOT|DOMAIN|PORT|XRAY_MEM_LIMIT|FV_USER|FV_HOME|FV_ENV_FILE|FV_ALLOWED_HOSTS|FV_ALLOWED_ORIGINS|FV_CPU_OPTS|FV_MEM_OPTS|FV_ENV_OPTS)@ ]]; then
             err "Rendered unit $u still contains unexpanded placeholder: ${BASH_REMATCH[0]}"
         fi
         [[ -f $dst && $(<"$dst") == "$new" ]] && continue
@@ -364,20 +378,69 @@ update_kernel() {
     fi
 }
 
+BBR_SYSCTL_CONF=${VPSM_BBR_SYSCTL:-/etc/sysctl.d/99-vpsm-bbr.conf}
+
 enable_bbr() {
-    [[ -n ${VPSM_NO_SERVICE:-} ]] && { msg "(dry run, skipped) enable BBR"; return 0; }
-    local cc
-    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
-    [[ $cc == bbr ]] && { ok "BBR is already enabled"; return 0; }
-    modprobe tcp_bbr 2>/dev/null
-    grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null ||
-        err "The current kernel does not support BBR (Linux 4.9+ required)"
-    cat >/etc/sysctl.d/99-vpsm-bbr.conf <<'EOF'
+    local best_effort="" cc avail mem buf_max dir tmp
+    [[ ${1:-} == --best-effort ]] && best_effort=1
+    [[ -n ${VPSM_NO_SERVICE:-} ]] && { msg "(dry run, skipped) enable BBR and TCP tuning"; return 0; }
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+    if [[ $cc != bbr ]]; then
+        modprobe tcp_bbr 2>/dev/null || true
+        avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null ||
+            cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)
+        if ! grep -qw bbr <<<"$avail"; then
+            if [[ -n $best_effort ]]; then
+                warn "The current kernel does not support BBR (Linux 4.9+ required); skipping BBR/TCP tuning"
+                return 1
+            fi
+            err "The current kernel does not support BBR (Linux 4.9+ required)"
+        fi
+    fi
+    mem=$(host_mem_mib)
+    if ((mem < 900)); then
+        buf_max=8388608
+    else
+        buf_max=16777216
+    fi
+    dir=${BBR_SYSCTL_CONF%/*}
+    mkdir -p "$dir" 2>/dev/null || true
+    tmp=$(mktemp "$dir/.vpsm-bbr.XXXXXX" 2>/dev/null) || tmp=""
+    if [[ -z $tmp ]]; then
+        if [[ -n $best_effort ]]; then
+            warn "Failed to write $BBR_SYSCTL_CONF; skipping BBR/TCP tuning"
+            return 1
+        fi
+        err "Failed to create temporary sysctl config"
+    fi
+    cat >"$tmp" <<EOF
+# Managed by vpsm - BBR congestion control and proxy TCP tuning
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_syncookies = 1
+net.core.rmem_max = $buf_max
+net.core.wmem_max = $buf_max
+net.ipv4.tcp_rmem = 4096 131072 $buf_max
+net.ipv4.tcp_wmem = 4096 65536 $buf_max
 EOF
-    sysctl -p /etc/sysctl.d/99-vpsm-bbr.conf >/dev/null
-    ok "BBR enabled"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$BBR_SYSCTL_CONF"
+    if sysctl -p "$BBR_SYSCTL_CONF" >/dev/null 2>&1; then
+        ok "BBR and TCP network tuning enabled"
+        return 0
+    fi
+    if [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true) == bbr ]]; then
+        ok "BBR enabled (some optional TCP sysctl parameters were skipped by this kernel/container)"
+        return 0
+    fi
+    rm -f "$BBR_SYSCTL_CONF"
+    if [[ -n $best_effort ]]; then
+        warn "Failed to apply BBR/TCP sysctl settings (read-only container or unsupported kernel)"
+        return 1
+    fi
+    err "Failed to apply BBR sysctl settings"
 }
 
 do_uninstall() {
@@ -403,7 +466,8 @@ do_uninstall() {
     fi
     local unit_dir=${VPSM_SYSTEMD_DIR:-/etc/systemd/system}
     rm -f "$unit_dir"/vpsm-{xray,caddy,traffic,firewall,futures-view,extra-sub}.service "$unit_dir"/vpsm-{traffic.timer,extra-sub.path}
-    rm -f /usr/local/bin/vpsm /etc/sysctl.d/99-vpsm-bbr.conf
+    rm -f /usr/local/bin/vpsm "$BBR_SYSCTL_CONF"
+    fw_untune_conntrack
     systemctl daemon-reload
     userdel "$SVC_USER" 2>/dev/null || true
     groupdel "$SVC_USER" 2>/dev/null || true

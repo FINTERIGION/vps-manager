@@ -476,6 +476,7 @@ set_udp() {
 
 regen_all() {
     fv_sync_env_file || warn "Failed to sync FuturesView environment file"
+    extra_sub_sync_marker
     xray_gen_config
     [[ -n $XRAY_CONF_CHANGED ]] && xray_active && xray_restart force
     caddy_gen

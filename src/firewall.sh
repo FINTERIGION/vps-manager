@@ -7,6 +7,8 @@ FW_DOCKER_IN_CHAIN="VPSM-DOCKER-IN"
 FW_OUT_CHAIN="VPSM-OUT"
 FW_SVC="vpsm-firewall"
 FW_STAMP="$ROOT/.fw_ports"
+FW_SYSCTL_CONF=${VPSM_FW_SYSCTL:-/etc/sysctl.d/99-vpsm-conntrack.conf}
+FW_MODLOAD_CONF=${VPSM_FW_MODLOAD:-/etc/modules-load.d/vpsm-conntrack.conf}
 
 fw_enabled() { [[ $(db_get '.settings.firewall.enabled // false') == true ]]; }
 fw_has_v6() { [[ -e /proc/net/if_inet6 ]]; }
@@ -54,15 +56,38 @@ fw_sshd_ports() {
 }
 
 fw_ssh_live_ports() {
-    local u
+    local u sock_ports="" main_pid="" pid
     {
         [[ -n ${SSH_CONNECTION:-} ]] && awk '{print $4}' <<<"$SSH_CONNECTION"
         if [[ -z ${VPSM_NO_SERVICE:-} ]]; then
-            cmd_exists ss && ss -ltnpH 2>/dev/null | awk '/users:\(\("sshd"/ {n = split($4, a, ":"); print a[n]}'
             for u in ssh.socket sshd.socket; do
-                systemctl is-active --quiet "$u" 2>/dev/null &&
-                    systemctl show -p Listen --value "$u" 2>/dev/null | sed -nE 's/.*:([0-9]+) \(Stream\).*/\1/p'
+                if systemctl is-active --quiet "$u" 2>/dev/null; then
+                    sock_ports+=$(systemctl show -p Listen --value "$u" 2>/dev/null | sed -nE 's/.*:([0-9]+) \(Stream\).*/\1/p')$'\n'
+                fi
             done
+            if [[ -n ${sock_ports//$'\n'/} ]]; then
+                printf '%s' "$sock_ports"
+            elif cmd_exists ss; then
+                for u in ssh.service sshd.service; do
+                    if systemctl is-active --quiet "$u" 2>/dev/null; then
+                        pid=$(systemctl show -p MainPID --value "$u" 2>/dev/null || true)
+                        if is_uint "$pid" && ((pid > 1)); then
+                            main_pid=$pid
+                            break
+                        fi
+                    fi
+                done
+                ss -ltnpH 2>/dev/null | awk -v mpid="$main_pid" '
+                    $4 ~ /^(127\.|\[::1\]:|::1:)/ { next }
+                    mpid != "" {
+                        if (index($0, "pid=" mpid ",") > 0 || index($0, "pid=" mpid ")") > 0) {
+                            n = split($4, a, ":"); print a[n]
+                        }
+                        next
+                    }
+                    /users:\(\("sshd"/ { n = split($4, a, ":"); print a[n] }
+                '
+            fi
         fi
     } | awk '/^[0-9]+$/' | sort -un
 }
@@ -179,6 +204,76 @@ fw_apply_docker() {
     return 0
 }
 
+fw_tune_conntrack() {
+    [[ -n ${VPSM_NO_SERVICE:-} ]] && return 0
+    local mem target cur hashsize tmp dir
+    mem=$(host_mem_mib)
+    if ((mem < 900)); then
+        target=65536
+    elif ((mem < 1900)); then
+        target=131072
+    else
+        target=262144
+    fi
+    cur=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo 0)
+    if is_uint "$cur" && ((cur > target)); then
+        target=$cur
+    fi
+    hashsize=$((target / 4))
+    dir=${FW_SYSCTL_CONF%/*}
+    mkdir -p "$dir" 2>/dev/null || true
+    if [[ -d $dir ]]; then
+        tmp=$(mktemp "$dir/.vpsm-conntrack.XXXXXX" 2>/dev/null) || tmp=""
+        if [[ -n $tmp ]]; then
+            cat >"$tmp" <<EOF
+# Managed by vpsm firewall - prevent conntrack table exhaustion under proxy load
+net.netfilter.nf_conntrack_max = $target
+net.netfilter.nf_conntrack_tcp_timeout_established = 7200
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_syn_recv = 30
+net.netfilter.nf_conntrack_udp_timeout = 30
+net.netfilter.nf_conntrack_udp_timeout_stream = 120
+EOF
+            if cmp -s "$tmp" "$FW_SYSCTL_CONF" 2>/dev/null; then
+                rm -f "$tmp"
+            else
+                chmod 644 "$tmp"
+                mv -f "$tmp" "$FW_SYSCTL_CONF" 2>/dev/null || rm -f "$tmp"
+            fi
+        fi
+    fi
+    dir=${FW_MODLOAD_CONF%/*}
+    mkdir -p "$dir" 2>/dev/null || true
+    if [[ -d $dir ]]; then
+        tmp=$(mktemp "$dir/.vpsm-conntrack.XXXXXX" 2>/dev/null) || tmp=""
+        if [[ -n $tmp ]]; then
+            printf 'nf_conntrack\n' >"$tmp"
+            if cmp -s "$tmp" "$FW_MODLOAD_CONF" 2>/dev/null; then
+                rm -f "$tmp"
+            else
+                chmod 644 "$tmp"
+                mv -f "$tmp" "$FW_MODLOAD_CONF" 2>/dev/null || rm -f "$tmp"
+            fi
+        fi
+    fi
+    if [[ -w /sys/module/nf_conntrack/parameters/hashsize ]]; then
+        cur=$(cat /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || echo 0)
+        if ! is_uint "$cur" || ((cur < hashsize)); then
+            printf '%s\n' "$hashsize" >/sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
+        fi
+    fi
+    [[ -f $FW_SYSCTL_CONF ]] && sysctl -p "$FW_SYSCTL_CONF" >/dev/null 2>&1 || true
+    return 0
+}
+
+fw_untune_conntrack() {
+    [[ -n ${VPSM_NO_SERVICE:-} ]] && return 0
+    rm -f "$FW_SYSCTL_CONF" "$FW_MODLOAD_CONF" 2>/dev/null || true
+    return 0
+}
+
 fw_apply() {
     if [[ -n ${VPSM_NO_SERVICE:-} ]]; then
         msg "(dry run, skipped) iptables-restore --noflush:"
@@ -203,6 +298,7 @@ fw_apply() {
         fi
     fi
     fw_allowed | cut -f1 >"$FW_STAMP"
+    fw_tune_conntrack
 }
 
 fw_guard_apply() {
@@ -330,6 +426,7 @@ fw_enable() {
 fw_disable() {
     db_write '.settings.firewall.enabled = false'
     fw_flush_input
+    fw_untune_conntrack
     ok "Firewall disabled, inbound whitelist removed (the Xray API guard stays active)"
 }
 fw_allow() {

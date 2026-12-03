@@ -56,6 +56,10 @@ export VPSM_SSH_DIR="$TMP/ssh"
 export VPSM_SYSTEMD_DIR="$TMP/systemd"
 export VPSM_SWAP_FILE="$TMP/swap/swapfile"
 export VPSM_FSTAB="$TMP/fstab"
+export VPSM_SWAP_SYSCTL="$TMP/sysctl.d/99-vpsm-swap.conf"
+export VPSM_FW_SYSCTL="$TMP/sysctl.d/99-vpsm-conntrack.conf"
+export VPSM_FW_MODLOAD="$TMP/modules-load.d/vpsm-conntrack.conf"
+export VPSM_BBR_SYSCTL="$TMP/sysctl.d/99-vpsm-bbr.conf"
 mkdir -p "$VPSM_ROOT" "$VPSM_SSH_DIR/sshd_config.d" "$VPSM_SYSTEMD_DIR" "$TMP/stubs"
 printf 'Port 22\nInclude %s/sshd_config.d/*.conf\n' "$VPSM_SSH_DIR" >"$VPSM_SSH_DIR/sshd_config"
 printf '# test fstab\n' >"$VPSM_FSTAB"
@@ -1404,6 +1408,317 @@ if (
 else
     ok_test "extra_sub_fetch aborts oversized stream via RLIMIT_FSIZE"
 fi
+
+# 15. Performance hardening regression tests
+# 15a. self_ips excludes Docker/VPN/private/temporary/tentative/deprecated addresses
+mkdir -p "$TMP/ip-bin"
+cat >"$TMP/ip-bin/ip" <<'EOF'
+#!/usr/bin/env bash
+cat <<'OUT'
+2: eth0    inet 203.0.113.10/24 brd 203.0.113.255 scope global eth0\       valid_lft forever preferred_lft forever
+2: eth0    inet6 2001:db8::10/64 scope global dynamic mngtmpaddr \       valid_lft 86395sec preferred_lft 14395sec
+2: eth0    inet6 2001:db8::99/64 scope global temporary dynamic \       valid_lft 86395sec preferred_lft 14395sec
+2: eth0    inet6 2001:db8::98/64 scope global deprecated dynamic \       valid_lft 86395sec preferred_lft 0sec
+2: eth0    inet6 2001:db8::97/64 scope global tentative dynamic \       valid_lft 86395sec preferred_lft 14395sec
+3: docker0 inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\       valid_lft forever preferred_lft forever
+4: br-abc1 inet 172.18.0.1/16 brd 172.18.255.255 scope global br-abc1\       valid_lft forever preferred_lft forever
+5: tailscale0 inet 100.64.1.2/32 scope global tailscale0\       valid_lft forever preferred_lft forever
+6: wg0     inet 10.20.0.1/24 scope global wg0\       valid_lft forever preferred_lft forever
+6: wg0     inet6 fd00::1/64 scope global wg0\       valid_lft forever preferred_lft forever
+7: clash0  inet 198.18.0.1/16 scope global clash0\       valid_lft forever preferred_lft forever
+OUT
+[[ -n ${IP_STUB_EXTRA_DOCKER:-} ]] &&
+    echo '8: br-def2 inet 172.22.0.1/16 brd 172.22.255.255 scope global br-def2\       valid_lft forever preferred_lft forever'
+[[ -n ${IP_STUB_EXTRA_PUBLIC:-} ]] &&
+    echo '2: eth0    inet 198.51.100.20/24 brd 198.51.100.255 scope global eth0\       valid_lft forever preferred_lft forever'
+exit 0
+EOF
+chmod 755 "$TMP/ip-bin/ip"
+pub_ips=$(PATH="$TMP/ip-bin:$PATH" self_ips)
+assert_eq '["2001:db8::10","203.0.113.10"]' "$(jq -c '.' <<<"$pub_ips")" \
+    "self_ips keeps only stable public IPs and filters Docker/VPN/private/temporary addresses"
+(
+    PATH="$TMP/ip-bin:$PATH"
+    xray_gen_config >/dev/null 2>&1
+    IP_STUB_EXTRA_DOCKER=1 xray_gen_config >/dev/null 2>&1
+    [[ -z $XRAY_CONF_CHANGED ]]
+) && ok_test "Docker bridge IP churn does not alter Xray config" ||
+    fail_test "Docker bridge IP churn does not alter Xray config"
+
+# 15b. Xray DNS uses UDP-first + DoH fallback with explicit timeoutMs
+assert_eq "1.1.1.1" "$(jq -r '.dns.servers[0].address' "$XRAY_CONF")" "Xray DNS prioritizes UDP 1.1.1.1"
+assert_eq "1500" "$(jq -r '.dns.servers[0].timeoutMs' "$XRAY_CONF")" "Xray UDP DNS sets 1500ms timeout"
+assert_eq "https+local://1.1.1.1/dns-query" "$(jq -r '.dns.servers[2].address' "$XRAY_CONF")" \
+    "Xray DNS retains Cloudflare DoH fallback"
+assert_eq "2500" "$(jq -r '.dns.servers[2].timeoutMs' "$XRAY_CONF")" "Xray DoH fallback sets 2500ms timeout"
+assert_eq "localhost" "$(jq -r '.dns.servers[4]' "$XRAY_CONF")" "Xray DNS keeps localhost as final fallback"
+
+# 15c. Hot user removal (xray api rmu) avoids Xray restart, falls back on API error or non-client diff
+mkdir -p "$BIN_DIR" "$TMP/hot-bin"
+cat >"$XRAY_BIN" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$XRAY_API_LOG"
+case "$1 $2" in
+    "run -test") exit 0 ;;
+    "api adu")
+        [[ ${XRAY_ADU_FAIL:-0} == 1 ]] && exit 1
+        echo "Added 1 user"
+        exit 0
+        ;;
+    "api rmu")
+        [[ ${XRAY_RMU_FAIL:-0} == 1 ]] && exit 1
+        echo "Removed 1 user"
+        exit 0
+        ;;
+    "api statsquery")
+        echo '{"stat":[]}'
+        exit 0
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod 755 "$XRAY_BIN"
+cat >"$TMP/hot-bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$HOT_SYSTEMCTL_LOG"
+case ${1:-} in
+    is-active) exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod 755 "$TMP/hot-bin/systemctl"
+export XRAY_API_LOG="$TMP/xray-api.log"
+export HOT_SYSTEMCTL_LOG="$TMP/hot-systemctl.log"
+: >"$XRAY_API_LOG"
+: >"$HOT_SYSTEMCTL_LOG"
+(
+    unset VPSM_NO_SERVICE
+    PATH="$TMP/ip-bin:$TMP/hot-bin:$PATH"
+    caddy_reload() { return 0; }
+    xray_gen_config >/dev/null 2>&1
+    : >"$XRAY_API_LOG"
+    : >"$HOT_SYSTEMCTL_LOG"
+    user_disable bob >/dev/null 2>&1
+)
+assert_file_contains "$XRAY_API_LOG" "api rmu -s 127.0.0.1:10085 -tag vless-reality -- bob" \
+    "disabling a user invokes xray api rmu for hot removal"
+assert_file_not_contains "$HOT_SYSTEMCTL_LOG" "restart vpsm-xray" \
+    "hot user removal does not restart Xray or drop other users"
+assert_file_not_contains "$XRAY_CONF" '"email": "bob"' "hot user removal updates config.json on disk"
+
+: >"$XRAY_API_LOG"
+: >"$HOT_SYSTEMCTL_LOG"
+(
+    unset VPSM_NO_SERVICE
+    PATH="$TMP/ip-bin:$TMP/hot-bin:$PATH"
+    caddy_reload() { return 0; }
+    user_enable bob >/dev/null 2>&1
+)
+assert_file_contains "$XRAY_API_LOG" "api adu -s 127.0.0.1:10085" \
+    "re-enabling a user invokes xray api adu"
+assert_file_not_contains "$HOT_SYSTEMCTL_LOG" "restart vpsm-xray" \
+    "re-enabling a user via api adu does not restart Xray"
+
+: >"$HOT_SYSTEMCTL_LOG"
+(
+    unset VPSM_NO_SERVICE
+    PATH="$TMP/ip-bin:$TMP/hot-bin:$PATH"
+    caddy_reload() { return 0; }
+    XRAY_RMU_FAIL=1 user_disable bob >/dev/null 2>&1
+)
+assert_file_contains "$HOT_SYSTEMCTL_LOG" "restart vpsm-xray" \
+    "failed xray api rmu falls back to restarting Xray"
+
+: >"$HOT_SYSTEMCTL_LOG"
+(
+    unset VPSM_NO_SERVICE
+    PATH="$TMP/ip-bin:$TMP/hot-bin:$PATH"
+    caddy_reload() { return 0; }
+    IP_STUB_EXTRA_PUBLIC=1 user_enable bob >/dev/null 2>&1
+)
+assert_file_contains "$HOT_SYSTEMCTL_LOG" "restart vpsm-xray" \
+    "simultaneous non-client config change and user add forces Xray restart"
+rm -f "$XRAY_BIN"
+xray_gen_config >/dev/null 2>&1
+
+# 15d. fw_tune_conntrack scales by RAM and fw_ssh_live_ports ignores ssh -R / X11 ports
+mkdir -p "$TMP/sysctl-bin"
+cat >"$TMP/sysctl-bin/sysctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$SYSCTL_STUB_LOG"
+case "${1:-} ${2:-}" in
+    "-n net.netfilter.nf_conntrack_max") echo 32768; exit 0 ;;
+    "-n net.ipv4.tcp_congestion_control") printf '%s\n' "${STUB_TCP_CC:-cubic}"; exit 0 ;;
+    "-n net.ipv4.tcp_available_congestion_control") printf '%s\n' "${STUB_TCP_AVAIL:-cubic reno bbr}"; exit 0 ;;
+    "-p "*) exit "${STUB_SYSCTL_P_RC:-0}" ;;
+    *) exit 0 ;;
+esac
+EOF
+cat >"$TMP/sysctl-bin/modprobe" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod 755 "$TMP/sysctl-bin/"*
+export SYSCTL_STUB_LOG="$TMP/sysctl-stub.log"
+: >"$SYSCTL_STUB_LOG"
+(
+    unset VPSM_NO_SERVICE
+    PATH="$TMP/sysctl-bin:$PATH" VPSM_MEM_MIB=512 fw_tune_conntrack
+)
+assert_file_contains "$VPSM_FW_SYSCTL" "net.netfilter.nf_conntrack_max = 65536" \
+    "fw_tune_conntrack sets 65536 max entries on 512 MiB VPS"
+assert_file_contains "$VPSM_FW_SYSCTL" "net.netfilter.nf_conntrack_tcp_timeout_established = 7200" \
+    "fw_tune_conntrack shortens established timeout from 5d to 2h"
+assert_file_contains "$VPSM_FW_MODLOAD" "nf_conntrack" \
+    "fw_tune_conntrack persists nf_conntrack module autoload for boot"
+(
+    unset VPSM_NO_SERVICE
+    PATH="$TMP/sysctl-bin:$PATH" VPSM_MEM_MIB=2048 fw_tune_conntrack
+)
+assert_file_contains "$VPSM_FW_SYSCTL" "net.netfilter.nf_conntrack_max = 262144" \
+    "fw_tune_conntrack scales max entries to 262144 on 2 GiB+ VPS"
+(
+    unset VPSM_NO_SERVICE
+    fw_untune_conntrack
+)
+[[ ! -e $VPSM_FW_SYSCTL && ! -e $VPSM_FW_MODLOAD ]] &&
+    ok_test "fw_untune_conntrack removes conntrack sysctl and modules-load files" ||
+    fail_test "fw_untune_conntrack removes conntrack sysctl and modules-load files"
+
+mkdir -p "$TMP/ssh-live-bin"
+cat >"$TMP/ssh-live-bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    "is-active --quiet ssh.socket" | "is-active --quiet sshd.socket")
+        [[ ${STUB_SSH_SOCKET:-0} == 1 && $3 == ssh.socket ]] && exit 0 || exit 3 ;;
+    "show -p Listen --value ssh.socket")
+        echo "[::]:2222 (Stream)" ;;
+    "is-active --quiet ssh.service")
+        [[ ${STUB_SSH_SOCKET:-0} == 1 ]] && exit 3 || exit 0 ;;
+    "show -p MainPID --value ssh.service")
+        echo "512" ;;
+    *) exit 3 ;;
+esac
+EOF
+cat >"$TMP/ssh-live-bin/ss" <<'EOF'
+#!/usr/bin/env bash
+cat <<'OUT'
+LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=512,fd=3))
+LISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=512,fd=4))
+LISTEN 0 128 127.0.0.1:6010 0.0.0.0:* users:(("sshd",pid=9001,fd=9))
+LISTEN 0 128 [::1]:6010 [::]:* users:(("sshd",pid=9001,fd=10))
+LISTEN 0 128 127.0.0.1:9000 0.0.0.0:* users:(("sshd",pid=9001,fd=11))
+LISTEN 0 128 0.0.0.0:9001 0.0.0.0:* users:(("sshd",pid=9001,fd=12))
+OUT
+EOF
+chmod 755 "$TMP/ssh-live-bin/"*
+live_svc_ports=$(unset VPSM_NO_SERVICE; unset SSH_CONNECTION; PATH="$TMP/ssh-live-bin:$PATH" fw_ssh_live_ports | tr '\n' ' ')
+assert_eq "2222 " "$live_svc_ports" \
+    "fw_ssh_live_ports keeps MainPID SSH port and ignores X11/ssh -R forwarding ports"
+live_sock_ports=$(unset VPSM_NO_SERVICE; unset SSH_CONNECTION; STUB_SSH_SOCKET=1 PATH="$TMP/ssh-live-bin:$PATH" fw_ssh_live_ports | tr '\n' ' ')
+assert_eq "2222 " "$live_sock_ports" \
+    "fw_ssh_live_ports reads only socket ports when ssh.socket is active"
+
+# 15e. enable_bbr tunes TCP buffers even when BBR is already active and supports --best-effort
+rm -f "$VPSM_BBR_SYSCTL"
+(
+    unset VPSM_NO_SERVICE
+    STUB_TCP_CC=bbr VPSM_MEM_MIB=512 PATH="$TMP/sysctl-bin:$PATH" enable_bbr >/dev/null 2>&1
+)
+assert_file_contains "$VPSM_BBR_SYSCTL" "net.core.default_qdisc = fq" \
+    "enable_bbr writes fq qdisc even when bbr is already active"
+assert_file_contains "$VPSM_BBR_SYSCTL" "net.ipv4.tcp_slow_start_after_idle = 0" \
+    "enable_bbr disables tcp_slow_start_after_idle"
+assert_file_contains "$VPSM_BBR_SYSCTL" "net.core.rmem_max = 8388608" \
+    "enable_bbr uses 8 MiB TCP buffer cap on 512 MiB VPS"
+(
+    unset VPSM_NO_SERVICE
+    STUB_TCP_CC=cubic VPSM_MEM_MIB=2048 PATH="$TMP/sysctl-bin:$PATH" enable_bbr >/dev/null 2>&1
+)
+assert_file_contains "$VPSM_BBR_SYSCTL" "net.core.rmem_max = 16777216" \
+    "enable_bbr uses 16 MiB TCP buffer cap on >=1 GiB VPS"
+if (
+    unset VPSM_NO_SERVICE
+    STUB_TCP_CC=cubic STUB_TCP_AVAIL="cubic reno" PATH="$TMP/sysctl-bin:$PATH" enable_bbr --best-effort >/dev/null 2>&1
+); then
+    fail_test "enable_bbr --best-effort returns non-zero when kernel lacks BBR"
+else
+    ok_test "enable_bbr --best-effort returns non-zero when kernel lacks BBR"
+fi
+
+# 15f. Adaptive GOMEMLIMIT, OOMScoreAdjust, FuturesView memory limits, and swap swappiness
+assert_eq "128MiB" "$(VPSM_MEM_MIB=480 xray_mem_limit)" "xray_mem_limit floors at 128MiB on 512MB VPS"
+assert_eq "256MiB" "$(VPSM_MEM_MIB=970 xray_mem_limit)" "xray_mem_limit renders 256MiB on real 1GB VPS"
+assert_eq "512MiB" "$(VPSM_MEM_MIB=1960 xray_mem_limit)" "xray_mem_limit renders 512MiB on real 2GB VPS"
+assert_eq "1024MiB" "$(VPSM_MEM_MIB=8192 xray_mem_limit)" "xray_mem_limit caps at 1024MiB on large VPS"
+
+mkdir -p "$TMP/mem-unit-dir"
+(
+    unset VPSM_NO_SERVICE
+    export VPSM_SYSTEMD_DIR="$TMP/mem-unit-dir"
+    export VPSM_MEM_MIB=1024
+    PATH="$TMP/unit-bin:$PATH" install_units
+) >/dev/null 2>&1
+assert_file_contains "$TMP/mem-unit-dir/vpsm-xray.service" "Environment=GOMEMLIMIT=256MiB" \
+    "install_units expands @XRAY_MEM_LIMIT@ dynamically in vpsm-xray.service"
+assert_file_contains "$TMP/mem-unit-dir/vpsm-xray.service" "OOMScoreAdjust=-500" \
+    "vpsm-xray.service protects Xray from OOM killer"
+assert_file_not_contains "$TMP/mem-unit-dir/vpsm-xray.service" "@" \
+    "vpsm-xray.service leaves no unexpanded placeholders"
+assert_file_contains "$TMP/mem-unit-dir/vpsm-caddy.service" "OOMScoreAdjust=-200" \
+    "vpsm-caddy.service sets OOM protection"
+assert_file_contains "$TMP/mem-unit-dir/vpsm-extra-sub.service" "ConditionPathExists=$ROOT/.has_extra_subs" \
+    "vpsm-extra-sub.service gates execution on .has_extra_subs marker"
+assert_file_contains "$TMP/mem-unit-dir/vpsm-extra-sub.service" "CPUQuota=25%" \
+    "vpsm-extra-sub.service caps CPU usage"
+
+fv_set_cpu_limit_cmd off >/dev/null 2>&1
+fv_rendered_off=$(VPSM_MEM_MIB=512 fv_render_unit)
+[[ $fv_rendered_off != *"CPUQuota="* && $fv_rendered_off == *"Nice=15"* &&
+    $fv_rendered_off == *"OOMScoreAdjust=500"* &&
+    $fv_rendered_off == *"MemoryHigh=192M"* && $fv_rendered_off == *"MemoryMax=256M"* &&
+    $fv_rendered_off != *"@"* ]] &&
+    ok_test "FuturesView keeps Nice=15, OOMScoreAdjust=500, and 512MB MemoryHigh/Max even when CPUQuota is off" ||
+    fail_test "FuturesView keeps Nice=15, OOMScoreAdjust=500, and 512MB MemoryHigh/Max even when CPUQuota is off"
+fv_rendered_2g=$(VPSM_MEM_MIB=2048 fv_render_unit)
+[[ $fv_rendered_2g == *"MemoryHigh=512M"* && $fv_rendered_2g == *"MemoryMax=768M"* ]] &&
+    ok_test "FuturesView scales MemoryHigh/Max on 2GB+ VPS" ||
+    fail_test "FuturesView scales MemoryHigh/Max on 2GB+ VPS"
+fv_set_cpu_limit_cmd 60 >/dev/null 2>&1
+
+(
+    unset VPSM_NO_SERVICE
+    PATH="$TMP/sysctl-bin:$PATH" swap_set 1M >/dev/null 2>&1
+)
+assert_file_contains "$VPSM_SWAP_SYSCTL" "vm.swappiness = 10" \
+    "swap_set configures vm.swappiness = 10"
+(
+    unset VPSM_NO_SERVICE
+    PATH="$TMP/sysctl-bin:$PATH" swap_off >/dev/null 2>&1
+)
+[[ ! -e $VPSM_SWAP_SYSCTL ]] &&
+    ok_test "swap_off removes managed swappiness sysctl config" ||
+    fail_test "swap_off removes managed swappiness sysctl config"
+
+# 15g. External subscription marker lifecycle and vpsm.sh extra-refresh fast-path
+[[ ! -e $EXTRA_HAS_MARKER ]] &&
+    ok_test ".has_extra_subs marker is absent when no external subscriptions exist" ||
+    fail_test ".has_extra_subs marker is absent when no external subscriptions exist"
+export FIXTURE="$PROJECT/tests/fixtures/valid.yaml"
+extra_sub_attach markerdemo https://subscriptions.example/clash.yaml '^Tokyo$' >/dev/null 2>&1
+[[ -f $EXTRA_HAS_MARKER ]] &&
+    ok_test "extra_sub_attach creates .has_extra_subs marker" ||
+    fail_test "extra_sub_attach creates .has_extra_subs marker"
+touch "$EXTRA_REFRESH_STAMP"
+: >"$JQ_SPY_LOG"
+PATH="$TMP/jq-spy-bin:$PATH" bash "$PROJECT/vpsm.sh" extra-refresh >/dev/null 2>&1
+[[ ! -s $JQ_SPY_LOG ]] &&
+    ok_test "vpsm.sh extra-refresh exits via fast-path during cooldown without invoking jq" ||
+    fail_test "vpsm.sh extra-refresh exits via fast-path during cooldown without invoking jq"
+extra_sub_detach markerdemo >/dev/null 2>&1
+[[ ! -e $EXTRA_HAS_MARKER ]] &&
+    ok_test "extra_sub_detach removes .has_extra_subs marker when last subscription is removed" ||
+    fail_test "extra_sub_detach removes .has_extra_subs marker when last subscription is removed"
 
 printf '\n%d tests passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))

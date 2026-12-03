@@ -31,6 +31,7 @@ ReadWritePaths=@ROOT@/caddy
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=51200
+OOMScoreAdjust=-200
 TimeoutStopSec=5s
 
 [Install]

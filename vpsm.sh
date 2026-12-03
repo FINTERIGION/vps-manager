@@ -2,6 +2,35 @@
 # vpsm - fixed numeric CLI for a single-node multi-user VLESS+Reality+Vision server
 set -o pipefail
 
+# Fast-path cooldown check for on-demand external subscription refresh:
+# avoid sourcing all libraries on every subscription fetch during cooldown.
+if [[ ${1:-} == extra-refresh && $# -eq 1 && ($EUID -eq 0 || -n ${VPSM_NO_SERVICE:-}) ]]; then
+    _fast_root=${VPSM_ROOT:-}
+    if [[ -z $_fast_root ]]; then
+        _fast_self=$(readlink -f "${BASH_SOURCE[0]}")
+        _fast_sh=${_fast_self%/*}
+        if [[ ${_fast_sh##*/} == sh && -f ${_fast_sh%/*}/users.json ]]; then
+            _fast_root=${_fast_sh%/*}
+        else
+            _fast_root=/etc/vpsm
+        fi
+    fi
+    if [[ -f $_fast_root/users.json ]]; then
+        _fast_now=${EPOCHSECONDS:-$(date +%s)}
+        _fast_min=${VPSM_EXTRA_REFRESH_MIN:-1800}
+        _fast_retry=${VPSM_EXTRA_RETRY_MIN:-300}
+        if [[ -f $_fast_root/.extra_refresh_stamp && $_fast_min =~ ^[0-9]+$ ]] && ((_fast_min > 0)); then
+            _fast_last=$(stat -c %Y "$_fast_root/.extra_refresh_stamp" 2>/dev/null || echo 0)
+            [[ $_fast_last =~ ^[0-9]+$ ]] && ((_fast_now - _fast_last < _fast_min)) && exit 0
+        fi
+        if [[ -f $_fast_root/.extra_attempt_stamp && $_fast_retry =~ ^[0-9]+$ ]] && ((_fast_retry > 0)); then
+            _fast_last=$(stat -c %Y "$_fast_root/.extra_attempt_stamp" 2>/dev/null || echo 0)
+            [[ $_fast_last =~ ^[0-9]+$ ]] && ((_fast_now - _fast_last < _fast_retry)) && exit 0
+        fi
+    fi
+    unset _fast_root _fast_self _fast_sh _fast_now _fast_min _fast_retry _fast_last
+fi
+
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 # shellcheck source=src/core.sh
 . "$(dirname "$SELF")/src/core.sh"

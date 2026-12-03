@@ -292,6 +292,7 @@ if [[ -z ${VPSM_NO_SERVICE:-} ]]; then
     for s in "$XRAY_SVC" "$CADDY_SVC"; do
         systemctl is-active --quiet "$s" || warn "$s failed to start, check: journalctl -u $s -n 50"
     done
+    enable_bbr --best-effort || true
 fi
 if [[ -n $FIREWALL ]]; then
     (fw_enable --yes) || warn "Failed to enable the firewall, retry later with: vpsm firewall on"

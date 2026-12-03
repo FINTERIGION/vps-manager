@@ -2,6 +2,7 @@
 Description=vpsm async external subscription refresh
 After=network-online.target
 StartLimitIntervalSec=0
+ConditionPathExists=@ROOT@/.has_extra_subs
 
 [Service]
 Type=oneshot
@@ -9,4 +10,6 @@ Environment=VPSM_ROOT=@ROOT@
 Environment=HOME=/root
 ExecStart=@ROOT@/sh/vpsm.sh extra-refresh
 Nice=10
+CPUQuota=25%
+IOSchedulingClass=idle
 

@@ -293,15 +293,28 @@ fv_sync_env_file() {
     fi
 }
 
+fv_mem_opts() {
+    local mem
+    mem=$(host_mem_mib)
+    if ((mem <= 768)); then
+        printf 'MemoryHigh=192M\nMemoryMax=256M'
+    elif ((mem <= 1536)); then
+        printf 'MemoryHigh=320M\nMemoryMax=448M'
+    else
+        printf 'MemoryHigh=512M\nMemoryMax=768M'
+    fi
+}
+
 fv_render_unit() {
-    local domain port xray_port cpu_limit cpu_opts="" allowed_hosts allowed_origins content
+    local domain port xray_port cpu_limit cpu_opts="" mem_opts="" allowed_hosts allowed_origins content
     domain=$(db_get '.settings.domain // ""' 2>/dev/null || echo "")
     port=$(fv_port 2>/dev/null || echo "8888")
     xray_port=$(db_get '.settings.port // 443' 2>/dev/null || echo "443")
     cpu_limit=$(fv_cpu_limit 2>/dev/null || echo "60")
     if [[ $cpu_limit =~ ^[1-9][0-9]*$ && $cpu_limit -gt 0 ]]; then
-        cpu_opts=$(printf 'CPUQuota=%s%%\nNice=15' "$cpu_limit")
+        cpu_opts=$(printf 'CPUQuota=%s%%' "$cpu_limit")
     fi
+    mem_opts=$(fv_mem_opts)
     if [[ -n $domain ]]; then
         if [[ $xray_port == 443 ]]; then
             allowed_hosts="127.0.0.1,localhost,$domain"
@@ -322,6 +335,11 @@ fv_render_unit() {
         content="${content//@FV_CPU_OPTS@/$cpu_opts}"
     else
         content=$(printf '%s\n' "$content" | grep -v '@FV_CPU_OPTS@')
+    fi
+    if [[ -n $mem_opts ]]; then
+        content="${content//@FV_MEM_OPTS@/$mem_opts}"
+    else
+        content=$(printf '%s\n' "$content" | grep -v '@FV_MEM_OPTS@')
     fi
     content=$(printf '%s\n' "$content" | grep -v '@FV_ENV_OPTS@')
     printf '%s\n' "$content"

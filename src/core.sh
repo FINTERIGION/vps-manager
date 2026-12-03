@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vpsm - shared library (sourced by vpsm.sh / install.sh, do not execute directly)
 
-VPSM_VERSION="1.5.6"
+VPSM_VERSION="1.5.7"
 SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [[ -z ${VPSM_ROOT:-} && ${SH_DIR##*/} == sh && -f ${SH_DIR%/*}/users.json ]]; then
@@ -40,6 +40,7 @@ EXTRA_REFRESH_STAMP="$ROOT/.extra_refresh_stamp"
 EXTRA_REFRESH_MIN=${VPSM_EXTRA_REFRESH_MIN:-1800}
 EXTRA_ATTEMPT_STAMP="$ROOT/.extra_attempt_stamp"
 EXTRA_RETRY_MIN=${VPSM_EXTRA_RETRY_MIN:-300}
+EXTRA_HAS_MARKER="$ROOT/.has_extra_subs"
 EXTRA_UA=${VPSM_EXTRA_UA:-clash-verge/v2.0.0 mihomo/1.18.0}
 
 API_PORT=10085
@@ -194,6 +195,9 @@ db_migrate() {
         | .settings.futures_view = ({enabled: false, port: 8888, repo: "https://github.com/FINTERIGION/futures-view.git", password: "", cpu_limit: 60, dce_api_key: "", dce_secret: ""} + (.settings.futures_view // {}))
         | del(.settings.ssh_port, .settings.cdn, .settings.nanobot)
         | .users |= map(del(.expire, .sources, .extra_subs))'
+    if declare -F extra_sub_sync_marker >/dev/null; then
+        extra_sub_sync_marker
+    fi
 }
 
 user_exists() { jq -e --arg n "$1" '.users[]|select(.name==$n)' "$DB" >/dev/null 2>&1; }
@@ -207,6 +211,20 @@ valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535)); }
 valid_xray_port() { valid_port "$1" && (($1 != 80 && $1 != CADDY_PORT && $1 != API_PORT && $1 != FV_PORT)); }
 valid_shortid() { [[ $1 =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; }
 is_uint() { [[ $1 =~ ^[0-9]+$ ]]; }
+
+host_mem_mib() {
+    local kb
+    if [[ -n ${VPSM_MEM_MIB:-} ]] && is_uint "$VPSM_MEM_MIB" && ((VPSM_MEM_MIB > 0)); then
+        printf '%s\n' "$VPSM_MEM_MIB"
+        return 0
+    fi
+    kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null)
+    if is_uint "$kb" && ((kb > 0)); then
+        printf '%s\n' "$((kb / 1024))"
+    else
+        printf '1024\n'
+    fi
+}
 
 valid_node_name() {
     [[ -n $1 && ${#1} -le 64 && $1 != *[\"\\[:cntrl:]]* ]] || return 1

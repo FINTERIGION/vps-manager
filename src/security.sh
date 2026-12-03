@@ -7,6 +7,7 @@ SSH_DROPIN="$SSH_ROOT/sshd_config.d/99-vpsm.conf"
 SWAP_FILE=${VPSM_SWAP_FILE:-/var/lib/vpsm/swapfile}
 FSTAB=${VPSM_FSTAB:-/etc/fstab}
 SWAP_MARKER="$ROOT/.swap_managed"
+SWAP_SYSCTL_CONF=${VPSM_SWAP_SYSCTL:-/etc/sysctl.d/99-vpsm-swap.conf}
 
 ssh_socket_unit() {
     local unit
@@ -233,6 +234,26 @@ swap_fstab_update() {
     mv -f "$tmp" "$FSTAB"
 }
 
+swap_tune_swappiness() {
+    local dir tmp
+    dir=${SWAP_SYSCTL_CONF%/*}
+    mkdir -p "$dir" 2>/dev/null || true
+    [[ -d $dir ]] || return 0
+    tmp=$(mktemp "$dir/.vpsm-swap.XXXXXX" 2>/dev/null) || return 0
+    cat >"$tmp" <<'EOF'
+# Managed by vpsm swap - keep proxy memory pages resident unless under real pressure
+vm.swappiness = 10
+EOF
+    if cmp -s "$tmp" "$SWAP_SYSCTL_CONF" 2>/dev/null; then
+        rm -f "$tmp"
+    else
+        chmod 644 "$tmp"
+        mv -f "$tmp" "$SWAP_SYSCTL_CONF" 2>/dev/null || rm -f "$tmp"
+    fi
+    [[ -f $SWAP_SYSCTL_CONF ]] && sysctl -p "$SWAP_SYSCTL_CONF" >/dev/null 2>&1 || true
+    return 0
+}
+
 swap_off() {
     if [[ -n ${VPSM_NO_SERVICE:-} ]]; then
         msg "(dry run, skipped) disable managed swap $SWAP_FILE"
@@ -245,7 +266,7 @@ swap_off() {
         swapoff "$SWAP_FILE" || err "Failed to disable $SWAP_FILE"
     fi
     swap_fstab_update off || err "Failed to update $FSTAB"
-    rm -f "$SWAP_FILE" "$SWAP_MARKER"
+    rm -f "$SWAP_FILE" "$SWAP_MARKER" "$SWAP_SYSCTL_CONF"
     ok "Managed swap disabled"
 }
 
@@ -297,6 +318,7 @@ swap_set() {
     touch "$SWAP_MARKER"
     chmod 600 "$SWAP_MARKER"
     swap_fstab_update on || err "Swap is active, but $FSTAB could not be updated"
+    swap_tune_swappiness
     ok "Managed swap configured: $(fmt_size "$bytes") at $SWAP_FILE"
 }
 

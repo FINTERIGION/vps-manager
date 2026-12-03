@@ -62,8 +62,8 @@ state_snapshot() {
 state_diff() {
     jq -r --argjson old "$1" '
         ([.users[] | select(.enabled) | {key: .name, value: .uuid}] | from_entries) as $new
-        | ([.users[] | select(.enabled) | select($old[.name] == null) | "add \(.name)"]
-           + [$old | to_entries[] | select($new[.key] != .value) | "rm \(.key)"])
+        | ([$old | to_entries[] | select($new[.key] != .value) | "rm \(.key)"]
+           + [.users[] | select(.enabled) | select($old[.name] != .uuid) | "add \(.name)"])
         | .[]' "$DB"
 }
 
@@ -100,16 +100,18 @@ apply_state() {
     [[ -n $changes ]] && force=1
     if [[ -n $XRAY_CONF_CHANGED ]]; then
         if xray_active; then
-            if [[ -z $changes ]] || grep -q '^rm ' <<<"$changes"; then
+            if [[ -n $XRAY_NON_CLIENT_CHANGED || -z $changes ]]; then
                 fallback=1
             else
                 while read -r op name; do
-                    [[ $op == add ]] || continue
-                    xray_adu "$name" || { fallback=1; break; }
+                    case $op in
+                        rm) xray_rmu "$name" || { fallback=1; break; } ;;
+                        add) xray_adu "$name" || { fallback=1; break; } ;;
+                    esac
                 done <<<"$changes"
             fi
             if [[ -n $fallback ]]; then
-                msg "Restarting Xray to apply user changes..."
+                msg "Restarting Xray to apply changes..."
                 if [[ -n $skip_pull ]]; then
                     xray_restart force skip || { warn "Failed to restart Xray, check: journalctl -u $XRAY_SVC -n 50"; restart_failed=1; }
                 else

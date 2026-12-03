@@ -8,7 +8,7 @@ DynamicUser=yes
 User=vpsm-xray
 StandardInput=file:@ROOT@/config.json
 Environment=XRAY_LOCATION_ASSET=@ROOT@/bin
-Environment=GOMEMLIMIT=128MiB
+Environment=GOMEMLIMIT=@XRAY_MEM_LIMIT@
 ExecStart=@ROOT@/bin/xray run -config stdin: -format json
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -29,6 +29,7 @@ LockPersonality=true
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=51200
+OOMScoreAdjust=-500
 
 [Install]
 WantedBy=multi-user.target

@@ -8,20 +8,9 @@ sub_server_rules() {
     {
         self_ips | jq -r '.[]'
         timeout 5 getent ahosts "$domain" 2>/dev/null | awk '{print $1}'
-    } | awk '
-        /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
-            split($0, o, ".")
-            if (o[1] == 0 || o[1] == 10 || o[1] == 127 || (o[1] == 169 && o[2] == 254) ||
-                (o[1] == 172 && o[2] >= 16 && o[2] <= 31) || (o[1] == 192 && o[2] == 168) ||
-                (o[1] == 100 && o[2] >= 64 && o[2] <= 127)) next
-            print "IP-CIDR," $0 "/32,DIRECT,no-resolve"
-            next
-        }
-        /:/ {
-            a = tolower($0)
-            if (a == "::1" || a ~ /^::ffff:/ || a ~ /^fe[89ab]/ || a ~ /^f[cd]/) next
-            print "IP-CIDR6," a "/128,DIRECT,no-resolve"
-        }' | sort -u
+    } | filter_public_ips | awk '
+        /:/ { print "IP-CIDR6," $0 "/128,DIRECT,no-resolve"; next }
+        { print "IP-CIDR," $0 "/32,DIRECT,no-resolve" }'
 }
 
 sub_render_clash() {

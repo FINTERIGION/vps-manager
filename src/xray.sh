@@ -25,14 +25,34 @@ xray_mlkem_ok() {
     return 1
 }
 
+filter_public_ips() {
+    awk '
+        /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+            split($0, o, ".")
+            if (o[1] == 0 || o[1] == 10 || o[1] == 127 || (o[1] == 169 && o[2] == 254) ||
+                (o[1] == 172 && o[2] >= 16 && o[2] <= 31) || (o[1] == 192 && o[2] == 168) ||
+                (o[1] == 100 && o[2] >= 64 && o[2] <= 127) ||
+                (o[1] == 198 && (o[2] == 18 || o[2] == 19))) next
+            print
+            next
+        }
+        /:/ {
+            a = tolower($0)
+            if (a == "::1" || a ~ /^::ffff:/ || a ~ /^fe[89ab]/ || a ~ /^f[cd]/) next
+            print a
+        }' | sort -u
+}
+
 self_ips() {
     { ip -o addr show scope global 2>/dev/null || true; } |
-        awk '!/ temporary/ {sub(/\/.*/, "", $4); print $4}' | sort -u | jq -Rnc '[inputs]'
+        awk '!/ (temporary|tentative|deprecated)/ {sub(/\/.*/, "", $4); print $4}' |
+        filter_public_ips | jq -Rnc '[inputs]'
 }
 
 xray_gen_config() {
-    local tmp errf
+    local tmp errf strip_filter
     XRAY_CONF_CHANGED=""
+    XRAY_NON_CLIENT_CHANGED=""
     tmp=$(mktemp "$ROOT/.cfg.XXXXXX.json") || err "Failed to create temporary file"
     if ! jq --argjson apiport "$API_PORT" --arg tag "$INBOUND_TAG" --arg dest "127.0.0.1:$CADDY_PORT" \
         --argjson selfips "$(self_ips)" '
@@ -59,10 +79,10 @@ xray_gen_config() {
           ],
           dns: {
             servers: [
-              "https+local://1.1.1.1/dns-query",
-              "https+local://8.8.8.8/dns-query",
-              "tcp+local://1.1.1.1:53",
-              "tcp+local://8.8.8.8:53",
+              {address: "1.1.1.1", timeoutMs: 1500},
+              {address: "8.8.8.8", timeoutMs: 1500},
+              {address: "https+local://1.1.1.1/dns-query", timeoutMs: 2500},
+              {address: "https+local://8.8.8.8/dns-query", timeoutMs: 2500},
               "localhost"
             ],
             queryStrategy: "UseIPv4"
@@ -99,6 +119,12 @@ xray_gen_config() {
     else
         warn "$XRAY_BIN not found, skipping config validation"
     fi
+    strip_filter='(.inbounds[] | select(.tag == $tag) | .settings.clients) = []'
+    if [[ ! -f $XRAY_CONF ]] || ! cmp -s \
+        <(jq -S --arg tag "$INBOUND_TAG" "$strip_filter" "$XRAY_CONF" 2>/dev/null) \
+        <(jq -S --arg tag "$INBOUND_TAG" "$strip_filter" "$tmp" 2>/dev/null); then
+        XRAY_NON_CLIENT_CHANGED=1
+    fi
     chmod 600 "$tmp"
     mv -f "$tmp" "$XRAY_CONF"
     XRAY_CONF_CHANGED=1
@@ -108,17 +134,22 @@ xray_gen_config() {
 xray_active() { svc_active "$XRAY_SVC"; }
 
 xray_adu() {
-    local name=$1 uuid f out
+    local name=$1 uuid f out rc=0
     uuid=$(user_get "$name" '.uuid')
     f=$(mktemp "$ROOT/.adu.XXXXXX.json") || return 1
     jq -n --arg tag "$INBOUND_TAG" --argjson port "$(db_get '.settings.port')" \
         --arg id "$uuid" --arg email "$name" \
         '{inbounds:[{tag:$tag,port:$port,protocol:"vless",
           settings:{clients:[{id:$id,email:$email,flow:"xtls-rprx-vision",level:0}],decryption:"none"}}]}' >"$f"
-    out=$(timeout 15 "$XRAY_BIN" api adu -s "$API_ADDR" "$f" 2>&1)
+    out=$(timeout 15 "$XRAY_BIN" api adu -s "$API_ADDR" "$f" 2>&1) || rc=$?
     rm -f "$f"
-    [[ $out == *"Added 1 user"* ]] || return 1
-    return 0
+    ((rc == 0)) && [[ $out == *"Added 1 user"* ]]
+}
+
+xray_rmu() {
+    local name=$1 out rc=0
+    out=$(timeout 15 "$XRAY_BIN" api rmu -s "$API_ADDR" -tag "$INBOUND_TAG" -- "$name" 2>&1) || rc=$?
+    ((rc == 0)) && [[ $out == *"Removed 1 user"* ]]
 }
 
 xray_restart() {

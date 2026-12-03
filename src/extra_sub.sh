@@ -5,6 +5,20 @@ EXTRA_MAX_BYTES=10485760
 
 extra_sub_count() { db_get '(.settings.extra_subs // []) | length'; }
 
+extra_sub_sync_marker() {
+    [[ -f $DB ]] || return 0
+    local count
+    count=$(extra_sub_count 2>/dev/null || echo 0)
+    if is_uint "$count" && ((count > 0)); then
+        if [[ ! -f $EXTRA_HAS_MARKER ]]; then
+            touch "$EXTRA_HAS_MARKER" 2>/dev/null && chmod 600 "$EXTRA_HAS_MARKER" 2>/dev/null || true
+        fi
+    elif [[ -e $EXTRA_HAS_MARKER ]]; then
+        rm -f "$EXTRA_HAS_MARKER" 2>/dev/null || true
+    fi
+    return 0
+}
+
 extra_sub_get() {
     db_get --arg a "$1" ".settings.extra_subs[]? | select(.alias == \$a) | $2"
 }
@@ -146,6 +160,7 @@ extra_sub_attach() {
         err "External subscription $alias was not attached"
     fi
     rm -f "$EXTRA_REFRESH_STAMP" "$EXTRA_ATTEMPT_STAMP"
+    extra_sub_sync_marker
     ok "External subscription $alias attached, every user now sees its nodes"
 }
 
@@ -174,6 +189,7 @@ extra_sub_detach() {
     fi
     rm -rf "$bak"
     rm -f "$db_snap" "$EXTRA_REFRESH_STAMP" "$EXTRA_ATTEMPT_STAMP"
+    extra_sub_sync_marker
     ok "External subscription $alias detached from every user"
 }
 
@@ -246,7 +262,10 @@ extra_sub_async_refresh() {
         fi
     fi
     count=$(extra_sub_count)
-    ((count > 0)) || return 0
+    if ! is_uint "$count" || ((count == 0)); then
+        extra_sub_sync_marker
+        return 0
+    fi
 
     mkdir -p "$ROOT"
     exec 8>"$EXTRA_LOCK_FILE"
